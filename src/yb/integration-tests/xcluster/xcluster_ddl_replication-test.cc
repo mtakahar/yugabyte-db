@@ -85,6 +85,7 @@ DECLARE_int32(heartbeat_interval_ms);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_uint32(replication_failure_delay_exponent);
 DECLARE_int32(timestamp_history_retention_interval_sec);
+DECLARE_double(transaction_max_missed_heartbeat_periods);
 DECLARE_int32(update_min_cdc_indices_interval_secs);
 DECLARE_uint64(vector_index_initial_chunk_size);
 DECLARE_uint64(vector_index_max_insert_tasks);
@@ -4827,6 +4828,56 @@ TEST_F(XClusterDDLReplicationTest, TruncateTable) {
   ASSERT_OK(verify_data());
 }
 
+// The target replays a TRUNCATE without firing its triggers: what they wrote on the source arrives
+// through replication.
+TEST_F(XClusterDDLReplicationTest, TruncateTableTriggers) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE tbl1(id int PRIMARY KEY)"));
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE tbl2(id int PRIMARY KEY)"));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE FUNCTION clear_tbl2() RETURNS trigger LANGUAGE plpgsql AS "
+      "$$ BEGIN DELETE FROM tbl2; RETURN NULL; END $$"));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE TRIGGER before_truncate BEFORE TRUNCATE ON tbl1 "
+      "FOR EACH STATEMENT EXECUTE FUNCTION clear_tbl2()"));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE TRIGGER after_truncate AFTER TRUNCATE ON tbl1 "
+      "FOR EACH STATEMENT EXECUTE FUNCTION clear_tbl2()"));
+  // Replication applies writes without firing triggers, so not even an ENABLE ALWAYS one fires.
+  ASSERT_OK(producer_conn_->Execute("ALTER TABLE tbl1 ENABLE ALWAYS TRIGGER after_truncate"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO tbl1 VALUES (generate_series(1, 10))"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO tbl2 VALUES (generate_series(1, 10))"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  // Hold back the replay until the target has applied the rows written after the TRUNCATE, which a
+  // trigger fired by the replay would delete.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = true;
+  ASSERT_OK(producer_conn_->Execute("TRUNCATE TABLE tbl1"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO tbl2 VALUES (generate_series(11, 20))"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNowWithoutDDLQueue());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = false;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  // On both sides tbl1 is empty, and tbl2 has only the 10 rows written after the TRUNCATE: the
+  // source's triggers deleted the first 10, and the replay deleted none.
+  const auto row_counts = "SELECT (SELECT count(*) FROM tbl1), (SELECT count(*) FROM tbl2)";
+  ASSERT_EQ(ASSERT_RESULT(producer_conn_->FetchRowAsString(row_counts)), "0, 10");
+  ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRowAsString(row_counts)), "0, 10");
+
+  // ENABLE REPLICA triggers fire only when session_replication_role is replica. Only the target
+  // uses that role here, so tbl2 keeps its rows unless the replay fires them.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_cache_connection) = false;
+  ASSERT_OK(consumer_conn_->ExecuteFormat(
+      "ALTER DATABASE $0 SET session_replication_role = replica", namespace_name));
+  ASSERT_OK(producer_conn_->Execute(
+      "ALTER TABLE tbl1 ENABLE REPLICA TRIGGER before_truncate, "
+      "ENABLE REPLICA TRIGGER after_truncate"));
+  ASSERT_OK(producer_conn_->Execute("TRUNCATE TABLE tbl1"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRowAsString(row_counts)), "0, 10");
+}
+
 // A rewrite of a colocated table writes tombstones for its old indexes. They replicate to the
 // target, which also replays the rewrite and writes its own.
 TEST_F(XClusterDDLReplicationTest, RewriteColocatedTableWithIndex) {
@@ -8987,6 +9038,25 @@ TEST_F(XClusterDDLReplicationStuckCreateTablePauseTest, LongRunningDdlIsNotStuck
   ASSERT_TRUE(ASSERT_RESULT(consumer_conn_->FetchRow<bool>(
       Format("SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname = '$0')", kStuckTableName))));
   ASSERT_FALSE(stuck_log.IsEventOccurred());
+}
+
+// A replicated CREATE TABLE must fail once its table is rolled back, so that ddl_queue retries it.
+TEST_F(XClusterDDLReplicationStuckCreateTablePauseTest, RolledBackCreateTableIsRetried) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  // With PITR, the rollback hides the table instead of deleting it.
+  ASSERT_OK(EnablePITROnClusters());
+  ASSERT_NO_FATALS(WedgeReplicatedCreateTable());
+
+  // Expire the create's transaction. The create's own timeout is 60s.
+  StringWaiterLogSink ddl_failed_log("Error when running DDL");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 0;
+  ASSERT_OK(ddl_failed_log.WaitFor(40s * kTimeMultiplier));
+
+  // Let the retry finish, and check that the new table replicates.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 30;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
+  InsertRowsIntoProducerTableAndVerifyConsumer(ASSERT_RESULT(
+      GetYsqlTable(&producer_cluster_, namespace_name, /*schema_name=*/"", kStuckTableName)));
 }
 
 // Restarting the target tserver while the source is down leaves it with no source client. Pausing

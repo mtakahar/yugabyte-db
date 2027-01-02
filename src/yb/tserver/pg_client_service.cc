@@ -59,6 +59,7 @@
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/sys_catalog_constants.h"
 
+#include "yb/rpc/local_call.h"
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc_context.h"
 #include "yb/rpc/rpc_controller.h"
@@ -112,6 +113,7 @@ using namespace std::placeholders;
 DEFINE_UNKNOWN_uint64(pg_client_session_expiration_ms, 60000,
                       "Pg client session expiration time in milliseconds.");
 
+DECLARE_bool(pg_client_run_local_reads_on_session_thread);
 DECLARE_bool(pg_client_use_shared_memory);
 
 DEFINE_RUNTIME_int32(get_locks_status_max_retry_attempts, 5,
@@ -264,6 +266,12 @@ class LockablePgClientSession {
         shared_mem_manager_.exchange(), shared_mem_manager_.session_id(),
         [this](size_t size) {
           Touch();
+          // Destroyed after the guard, so it runs the read without the session lock, and other
+          // requests of the session do not wait for the read.
+          std::optional<rpc::DeferredLocalCall> local_call;
+          if (FLAGS_pg_client_run_local_reads_on_session_thread) {
+            local_call.emplace();
+          }
           auto guard = Guard();
           session_.ProcessSharedRequest(
               size, &exchange_runnable_->exchange(),
@@ -2223,6 +2231,13 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return Status::OK();
   }
 
+  Status CheckSessionTxnNotAborted(uint64_t session_id) {
+    auto session_info = GetSessionInfo(session_id, TouchSession::kFalse);
+    // An unknown session has no txn to check.
+    return session_info.ok() ? (*session_info)->session().CheckSessionTxnNotAborted()
+                             : Status::OK();
+  }
+
   Result<PgTxnSnapshot> GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id) {
     return txn_snapshot_manager_.Get(snapshot_id);
   }
@@ -3254,6 +3269,10 @@ void PgClientServiceImpl::BumpDatabaseSequenceCacheEpoch(PgOid db_oid) {
 Result<PgTxnSnapshot> PgClientServiceImpl::GetLocalPgTxnSnapshot(
     const PgTxnSnapshotLocalId& snapshot_id) {
   return impl_->GetLocalPgTxnSnapshot(snapshot_id);
+}
+
+Status PgClientServiceImpl::CheckSessionTxnNotAborted(uint64_t session_id) {
+  return impl_->CheckSessionTxnNotAborted(session_id);
 }
 
 std::unordered_map<PgOid, HybridTime> PgClientServiceImpl::GetDatabasePins() {
