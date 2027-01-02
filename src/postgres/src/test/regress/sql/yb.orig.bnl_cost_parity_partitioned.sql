@@ -59,11 +59,12 @@
 --   the hash join's 7 requests against the merge join's 4 (661, 662), and the
 --   nested loop's 17 against the hash and merge joins' 4 (681).
 -- - 672, 673 and 692: the nested loop reads the inner side once into a
---   Materialize and compares every pair in its Join Filter, as it does in 691
---   and 693.  The requests and the work count only the reads, so it ties with
---   the hash join, and the cost puts it last.  It disagrees with the cost in
---   672 and 692, where rt_rank puts it ahead of the batched nested loop, and
---   in 673, where rt_rank puts it ahead of the merge join (below).
+--   Materialize and compares every pair in its Join Filter, as it does in
+--   662, 663, 671, 691 and 693.  The requests and the work count only the
+--   reads, so it ties with the hash join, and the cost puts it last.  It
+--   disagrees with the cost in 672 and 692, where rt_rank puts it ahead of
+--   the batched nested loop, and in 673, where rt_rank puts it ahead of the
+--   merge join (below).
 -- - 663 and 673: the merge join is costed for the rows it takes from each
 --   input, but each input reads a full page after its first request (#41442).
 --   In 663 the planner chooses it, with 8 requests against the batched nested
